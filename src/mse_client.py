@@ -22,6 +22,15 @@ class ConnectionStats:
     messages_received: int = 0
     connected_at: float | None = None
     last_media_at: float | None = None
+    media_started_at: float | None = None
+
+
+class FirstMediaTimeoutError(TimeoutError):
+    """The MSE request was acknowledged but never delivered media."""
+
+
+class MediaStalledError(TimeoutError):
+    """An established MSE consumer stopped delivering binary media."""
 
 
 class MSEKeeper:
@@ -30,18 +39,30 @@ class MSEKeeper:
         self.config = config
         self.logger = logger
         self.stats = ConnectionStats()
+        self._outage_started_at: float | None = None
+        self._stale_reconnect_count = 0
 
     async def run(self, stop: asyncio.Event) -> None:
         delay = self.config.reconnect_initial
         attempt = 0
         while not stop.is_set():
             attempt += 1
+            reconnect_reason = "connection_ended"
             try:
                 await self._consume(stop, attempt)
                 delay = self.config.reconnect_initial
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # connection errors are expected operational events
+                reconnect_reason = type(exc).__name__
+                now = time.monotonic()
+                stable_media = (
+                    self.stats.media_started_at is not None
+                    and now - self.stats.media_started_at
+                    >= self.config.reconnect_stable
+                )
+                if stable_media:
+                    delay = self.config.reconnect_initial
                 error_message = str(exc).replace(self.stream.url, "<redacted-url>")
                 log_event(
                     self.logger,
@@ -65,6 +86,7 @@ class MSEKeeper:
                 event="reconnect_wait",
                 stream=self.stream.identifier,
                 retry_in_seconds=round(jittered, 2),
+                reason=reconnect_reason,
             )
             try:
                 await asyncio.wait_for(stop.wait(), timeout=jittered)
@@ -116,14 +138,48 @@ class MSEKeeper:
             stats_task = asyncio.create_task(self._report_stats(stop))
             try:
                 while not stop.is_set():
+                    self._raise_if_media_stale(time.monotonic())
                     try:
-                        message = await asyncio.wait_for(websocket.recv(), timeout=1)
+                        message = await asyncio.wait_for(
+                            websocket.recv(),
+                            timeout=min(
+                                1,
+                                self.config.first_media_timeout,
+                                self.config.media_stale_timeout,
+                            ),
+                        )
                     except TimeoutError:
                         continue
                     if isinstance(message, bytes):
+                        now = time.monotonic()
+                        first_media = self.stats.last_media_at is None
                         self.stats.bytes_received += len(message)
                         self.stats.messages_received += 1
-                        self.stats.last_media_at = time.monotonic()
+                        self.stats.last_media_at = now
+                        if first_media:
+                            self.stats.media_started_at = now
+                            log_event(
+                                self.logger,
+                                logging.INFO,
+                                "MSE media started",
+                                event="media_started",
+                                stream=self.stream.identifier,
+                                attempt=attempt,
+                            )
+                            if self._outage_started_at is not None:
+                                log_event(
+                                    self.logger,
+                                    logging.INFO,
+                                    "MSE media recovered",
+                                    event="media_recovered",
+                                    stream=self.stream.identifier,
+                                    outage_duration_seconds=round(
+                                        now - self._outage_started_at, 1
+                                    ),
+                                    stale_reconnect_count=self._stale_reconnect_count,
+                                )
+                                self._outage_started_at = None
+                                self._stale_reconnect_count = 0
                     else:
                         self._log_control_message(message)
             except websockets.ConnectionClosed:
@@ -131,6 +187,46 @@ class MSEKeeper:
             finally:
                 stats_task.cancel()
                 await asyncio.gather(stats_task, return_exceptions=True)
+
+    def _raise_if_media_stale(self, now: float) -> None:
+        connected_at = self.stats.connected_at or now
+        if self.stats.last_media_at is None:
+            connection_age = now - connected_at
+            if connection_age < self.config.first_media_timeout:
+                return
+            log_event(
+                self.logger,
+                logging.WARNING,
+                "MSE acknowledgement produced no media",
+                event="first_media_timeout",
+                stream=self.stream.identifier,
+                connection_age_seconds=round(connection_age, 1),
+            )
+            raise FirstMediaTimeoutError(
+                f"no media received within {self.config.first_media_timeout:g} seconds"
+            )
+
+        last_media_age = now - self.stats.last_media_at
+        if last_media_age < self.config.media_stale_timeout:
+            return
+        if self._outage_started_at is None:
+            self._outage_started_at = self.stats.last_media_at
+        self._stale_reconnect_count += 1
+        log_event(
+            self.logger,
+            logging.WARNING,
+            "MSE media stalled; recycling consumer",
+            event="media_stalled",
+            stream=self.stream.identifier,
+            connection_age_seconds=round(now - connected_at, 1),
+            last_media_age_seconds=round(last_media_age, 1),
+            bytes_received=self.stats.bytes_received,
+            messages_received=self.stats.messages_received,
+            stale_reconnect_count=self._stale_reconnect_count,
+        )
+        raise MediaStalledError(
+            f"no media received for {self.config.media_stale_timeout:g} seconds"
+        )
 
     def _log_control_message(self, message: str) -> None:
         try:

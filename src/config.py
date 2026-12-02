@@ -27,6 +27,9 @@ class Config:
     reconnect_max: float
     stats_interval: float
     handshake_timeout: float
+    first_media_timeout: float
+    media_stale_timeout: float
+    reconnect_stable: float
     log_level: str
     log_format: str
 
@@ -68,8 +71,8 @@ def load_config() -> Config:
             raise ValueError(f"MSE_URLS item {index} must be a ws:// or wss:// URL")
         streams.append(StreamConfig(_stream_identifier(url, index), url))
 
-    reconnect_initial = _positive_float("RECONNECT_INITIAL_SECONDS", 2)
-    reconnect_max = _positive_float("RECONNECT_MAX_SECONDS", 60)
+    reconnect_initial = _positive_float("RECONNECT_INITIAL_SECONDS", 5)
+    reconnect_max = _positive_float("RECONNECT_MAX_SECONDS", 30)
     if reconnect_max < reconnect_initial:
         raise ValueError(
             "RECONNECT_MAX_SECONDS must be greater than or equal to "
@@ -87,6 +90,9 @@ def load_config() -> Config:
         reconnect_max=reconnect_max,
         stats_interval=_positive_float("STATS_INTERVAL_SECONDS", 30),
         handshake_timeout=_positive_float("HANDSHAKE_TIMEOUT_SECONDS", 10),
+        first_media_timeout=_positive_float("FIRST_MEDIA_TIMEOUT_SECONDS", 30),
+        media_stale_timeout=_positive_float("MEDIA_STALE_TIMEOUT_SECONDS", 15),
+        reconnect_stable=_positive_float("RECONNECT_STABLE_SECONDS", 60),
         log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
         log_format=log_format,
     )

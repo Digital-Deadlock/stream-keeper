@@ -61,15 +61,19 @@ independent sidecar refers to the sidecar itself, not Frigate.
 | --- | --- | --- | --- |
 | `MSE_URLS` | yes | none | JSON array of `ws://` or `wss://` go2rtc MSE URLs |
 | `MSE_CODECS` | no | common go2rtc browser codecs | Codecs offered in the MSE request |
-| `RECONNECT_INITIAL_SECONDS` | no | `2` | Initial reconnect delay |
-| `RECONNECT_MAX_SECONDS` | no | `60` | Maximum reconnect delay |
+| `RECONNECT_INITIAL_SECONDS` | no | `5` | Initial reconnect delay |
+| `RECONNECT_MAX_SECONDS` | no | `30` | Maximum reconnect delay |
 | `HANDSHAKE_TIMEOUT_SECONDS` | no | `10` | WebSocket and MSE acknowledgement timeout |
+| `FIRST_MEDIA_TIMEOUT_SECONDS` | no | `30` | Maximum wait for initial binary media after negotiation |
+| `MEDIA_STALE_TIMEOUT_SECONDS` | no | `15` | Recycle a connected consumer after this long without binary media |
+| `RECONNECT_STABLE_SECONDS` | no | `60` | Media-flow duration required before reconnect backoff resets |
 | `STATS_INTERVAL_SECONDS` | no | `30` | Media-counter log interval |
 | `LOG_LEVEL` | no | `INFO` | Python log level |
 | `LOG_FORMAT` | no | `json` | `json` or `text` |
 
-Reconnect delays use bounded exponential backoff with jitter. Zero incoming
-bytes are reported but do not cause a deliberate bootstrap consumer to close.
+Reconnect delays use bounded exponential backoff with jitter. A connection that
+negotiates but does not deliver binary media is recycled. Backoff resets only
+after media has flowed for the configured stable period.
 
 ## Logging
 
@@ -79,7 +83,13 @@ media byte/message counters, disconnect errors, and reconnect timing.
 ```json
 {"event":"negotiated","level":"INFO","stream":"camera_1","content_type":"video/mp4; codecs=..."}
 {"event":"media_stats","level":"INFO","stream":"camera_1","bytes_received":1048576,"messages_received":120}
+{"event":"media_stalled","level":"WARNING","stream":"camera_1","last_media_age_seconds":15.2}
+{"event":"media_recovered","level":"INFO","stream":"camera_1","outage_duration_seconds":21.4}
 ```
+
+Stale-media recovery recreates only the affected MSE consumer. It does not
+restart or modify Frigate, go2rtc, Docker, or the source device. Media recovery
+in the keeper still does not prove that Frigate recovered.
 
 The `stream` value is the runtime `src` value. Avoid using sensitive or
 person-identifying stream names if logs may be shared publicly.
